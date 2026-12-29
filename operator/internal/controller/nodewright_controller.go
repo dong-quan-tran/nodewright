@@ -650,6 +650,28 @@ func reconcileResult(result *ctrl.Result, retryPending bool, maxInterval time.Du
 	return ctrl.Result{RequeueAfter: maxInterval}
 }
 
+// A config-only edit leaves the package version and completed node state intact.
+// Check the same versioned ConfigMap that HandleConfigUpdates will reset nodes for.
+func (r *SkyhookReconciler) configUpdatePending(ctx context.Context, nw *wrapper.Skyhook) (bool, error) {
+	for _, pkg := range nw.Spec.Packages {
+		if len(pkg.ConfigMap) == 0 {
+			continue
+		}
+		key := client.ObjectKey{Namespace: r.opts.Namespace, Name: packageConfigMapName(nw.Name, pkg.Name, pkg.Version)}
+		var cm corev1.ConfigMap
+		if err := r.Get(ctx, key, &cm); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue // UpsertConfigmaps creates a missing ConfigMap without resetting nodes.
+			}
+			return false, fmt.Errorf("reading package ConfigMap %s for Ready: %w", key, err)
+		}
+		if !maps.Equal(cm.Data, pkg.ConfigMap) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // refreshSkyhookConditions updates and persists the per-Skyhook conditions
 // that have to stay accurate regardless of pause / disable / delete state:
 //
@@ -670,6 +692,13 @@ func reconcileResult(result *ctrl.Result, retryPending bool, maxInterval time.Du
 // DeletionBlocked condition + Warning event fire on CR deletion.
 func (r *SkyhookReconciler) refreshSkyhookConditions(ctx context.Context, clusterState *clusterState, skyhook SkyhookNodes) error {
 	nodeWright := skyhook.GetSkyhook()
+	if skyhook.IsComplete() {
+		pending, err := r.configUpdatePending(ctx, nodeWright)
+		if err != nil {
+			return err
+		}
+		nodeWright.ConfigUpdatePending = pending
+	}
 	dependencyGraph, graphErr := nodeWright.Spec.BuildGraph()
 	if graphErr == nil {
 		graphErr = dependencyGraph.Valid()
